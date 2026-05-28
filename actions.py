@@ -1,6 +1,6 @@
 import numpy as np
 from shapely.geometry import box
-from utils import is_path_clear   # ← اضافه کن
+from utils import is_path_clear 
 
 class Action:
     def __init__(self, name, params):
@@ -40,6 +40,8 @@ class Pick(Action):
             print("  → Object not found!")
             return False
         
+        
+        
         obj = world.objects[self.obj_name]
         dist = np.linalg.norm(world.robot_pos - obj['pos'])
         print(f"  → Distance to {self.obj_name}: {dist:.2f}")
@@ -47,6 +49,8 @@ class Pick(Action):
         if dist > 1.8:  
             print("  → Too far to pick!")
             return False
+        
+        world.holding_color = world.objects[self.obj_name]['color']
         
         world.holding = self.obj_name
         del world.objects[self.obj_name]
@@ -72,7 +76,7 @@ class Place(Action):
         world.objects[self.obj_name] = {
             'pos': self.target_pos.copy(),
             'size': (0.8, 0.8),
-            'color': (255, 80, 80),
+            'color': world.holding_color,
             'polygon': box(self.target_pos[0]-0.4, self.target_pos[1]-0.4,
                           self.target_pos[0]+0.4, self.target_pos[1]+0.4)
         }

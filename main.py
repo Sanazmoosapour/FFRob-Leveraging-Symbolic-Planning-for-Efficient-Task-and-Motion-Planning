@@ -4,6 +4,7 @@ from actions import Pick, Place, Move
 from planner import Planner, State
 import pygame
 import time
+import numpy as np
 
 world = World()
 vis = Visualizer(world)
@@ -13,63 +14,50 @@ world.add_object("green", 8, 3, color=(80, 255, 80))
 world.add_object("blue",  3, 7, color=(80, 80, 255))
 
 planner = Planner(world)
-planner.reset_visited()        
-current_state = State(world.robot_pos, world.holding, world.objects)
-visited = set()
 
+start_state = State(world.robot_pos, world.holding, world.objects)
+print("Planning...")
+plan = planner.solve(start_state)
 
-for step in range(120):
-    if planner.is_goal(current_state):
-        break
-    
-    visited.add(hash(current_state))
-    planner.visited.add(hash(current_state)) 
-    
-    successors = planner.get_successors(current_state)
-    
-    best_action = None
-    best_h = float('inf')
-    
-    for act in successors:
-        temp_poses = current_state.object_poses.copy()
-        temp_holding = current_state.holding
-        temp_pos = current_state.robot_pos.copy()
-        
-        if act[0] == "Move":
-            temp_pos = act[1].copy()
-        elif act[0] == "Pick":
-            obj = act[1]
-            if obj in temp_poses:
-                temp_holding = obj
-                del temp_poses[obj]
-        elif act[0] == "Place":
-            obj = act[1]
-            target = act[2]
-            temp_holding = None
-            temp_poses[obj] = target.copy()
-        
-        temp_state = State(temp_pos, temp_holding, temp_poses)
-        h = planner.heuristic(temp_state)
-        
-        if h < best_h:
-            best_h = h
-            best_action = act
-    
-    if best_action is None:
-        print("no action")
-        break
-    
-    print(f"Step {step}: {best_action} | h = {best_h}")
-    
-    if best_action[0] == "Move":
-        Move(best_action[1]).apply(world)
-    elif best_action[0] == "Pick":
-        Pick(best_action[1]).apply(world)
-    elif best_action[0] == "Place":
-        Place(best_action[1], best_action[2]).apply(world)
-    
-    current_state = State(world.robot_pos, world.holding, world.objects)
-    vis.draw(planner)
-    time.sleep(0.4)
+if plan:
 
-pygame.quit()
+    print("\n" + "="*30)
+    print(f"🔥 PLAN FOUND! Total steps: {len(plan)}")
+    print("="*30)
+    
+    for i, (action_type, params) in enumerate(plan):
+        if action_type == "Move":
+            pos = np.round(params[0], 2)
+            print(f"Step {i+1:02d}: 🏃 Move to {pos}")
+        elif action_type == "Pick":
+            print(f"Step {i+1:02d}: 🖐️  Pick {params[0]}")
+        elif action_type == "Place":
+            pos = np.round(params[1], 2)
+            print(f"Step {i+1:02d}: 📍 Place {params[0]} at {pos}")
+    
+    print("="*30)
+    input("Press Enter to start execution...")
+    
+    print(f"Executing Plan: {len(plan)} steps")
+    for action_type, params in plan:
+        print(f"Action: {action_type} | Params: {params}")
+        
+        success = False
+        if action_type == "Move":
+            act = Move(params[0])
+            success = act.apply(world)
+        elif action_type == "Pick":
+            act = Pick(params[0])
+            success = act.apply(world)
+        elif action_type == "Place":
+            act = Place(params[0], params[1])
+            success = act.apply(world)
+            
+        if not success:
+            print(f"!!! Failed to execute {action_type}. Breaking plan.")
+            break
+            
+        vis.draw(planner)
+        time.sleep(0.6)
+else:
+    print("No plan found. Try increasing CRG samples.")

@@ -3,35 +3,43 @@ from collections import defaultdict
 from utils import is_path_clear
 
 class CRG:
-    def __init__(self, world, num_samples=60):
+    def __init__(self, world, num_samples=80):
         self.world = world
         self.nodes = []
         self.edges = defaultdict(list)
         self.cache = {}
-        self.num_samples = num_samples
-        self._generate_nodes()
+        self._generate_nodes(num_samples)
         self.connect_nearby()
     
-    def _generate_nodes(self):
-        base = [[2,2], [3,5], [5,5], [7,5], [8,5], [8,8], [8,2], [3,8], [5,8]]
+    def _generate_nodes(self, num_samples):
+        base = [[2,2], [4,4], [6,4], [8,4], [8,7], [8,2], [3,8], [5,8], [7,8]]
         for p in base:
             self.add_node(p)
         
         for goal_pos in self.world.goals.values():
             self.add_node(goal_pos)
-            for dx in [-1.2, -0.6, 0, 0.6, 1.2]:
-                for dy in [-1.2, -0.6, 0, 0.6, 1.2]:
+            for dx in [-1.5, -1.0, -0.5, 0, 0.5, 1.0, 1.5]:
+                for dy in [-1.5, -1.0, -0.5, 0, 0.5, 1.0, 1.5]:
                     self.add_node(goal_pos + np.array([dx, dy]))
         
-        for _ in range(self.num_samples):
-            x = np.random.uniform(1.0, 9.0)
-            y = np.random.uniform(1.0, 9.0)
+        for _ in range(num_samples):
+            x = np.random.uniform(0.8, 9.2)
+            y = np.random.uniform(0.8, 9.2)
             self.add_node([x, y])
+
+        for name, obj in self.world.objects.items():
+            pos = obj['pos']
+            offsets = [[1.2, 0], [-1.2, 0], [0, 1.2], [0, -1.2], [1.1, 1.1], [-1.1, -1.1]]
+            for off in offsets:
+                self.add_node(pos + np.array(off))
+
+        for name, goal_pos in self.world.goals.items():
+            self.add_node(goal_pos) # 
     
     def add_node(self, pos):
         pos = np.array(pos).flatten()
         for i, p in enumerate(self.nodes):
-            if np.linalg.norm(p - pos) < 0.35:
+            if np.linalg.norm(p - pos) < 0.4:
                 return i
         self.nodes.append(pos)
         return len(self.nodes) - 1
@@ -39,8 +47,7 @@ class CRG:
     def connect_nearby(self):
         for i in range(len(self.nodes)):
             for j in range(i+1, len(self.nodes)):
-                dist = np.linalg.norm(self.nodes[i] - self.nodes[j])
-                if dist < 2.5: 
+                if np.linalg.norm(self.nodes[i] - self.nodes[j]) < 3.0:
                     self.edges[i].append(j)
                     self.edges[j].append(i)
     

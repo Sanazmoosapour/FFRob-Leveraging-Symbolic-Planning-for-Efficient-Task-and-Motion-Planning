@@ -7,10 +7,11 @@ class World:
         self.height = height
         self.objects = {}
         self.holding = None
+        self.holding_color = None
         self.robot_pos = np.array([2.0, 2.0])
         
         self.goals = {
-            "red":   np.array([3.0, 5.0]),
+            "red":   np.array([8.0, 5.0]),
             "green": np.array([8.0, 7.0]),
             "blue":  np.array([8.0, 3.0])
         }
@@ -25,8 +26,9 @@ class World:
     
     def is_collision(self, pos, size=(0.6, 0.6)):
         robot_box = box(pos[0]-size[0]/2, pos[1]-size[1]/2, 
-                       pos[0]+size[0]/2, pos[1]+size[1]/2)
-        for obj in self.objects.values():
+                    pos[0]+size[0]/2, pos[1]+size[1]/2)
+        for name, obj in self.objects.items():
+   
             if robot_box.intersects(obj['polygon']):
                 return True
         return False
