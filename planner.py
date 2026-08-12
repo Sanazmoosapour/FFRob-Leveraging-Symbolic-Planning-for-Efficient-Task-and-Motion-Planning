@@ -1,149 +1,189 @@
-from collections import defaultdict
-from crg import CRG
 import heapq
+import itertools
 import numpy as np
-import itertools 
 
-class State:
-    def __init__(self, robot_pos, holding, object_poses_dict):
-        self.robot_pos = np.array(robot_pos).flatten()
-        self.holding = holding
-        self.object_poses = {}
-        for name, obj in object_poses_dict.items():
-            if isinstance(obj, dict) and 'pos' in obj:
-                self.object_poses[name] = np.array(obj['pos']).flatten()
-            else:
-                self.object_poses[name] = np.array(obj).flatten()
-    
-    def __hash__(self):
-        poses = tuple(sorted((name, tuple(np.round(pos, 2))) 
-                           for name, pos in self.object_poses.items()))
-        return hash((tuple(np.round(self.robot_pos, 2)), self.holding, poses))
-    
-    def __eq__(self, other):
-        if not isinstance(other, State):
-            return False
-        return (np.allclose(self.robot_pos, other.robot_pos, atol=0.1) and 
-                self.holding == other.holding and 
-                self.object_poses == other.object_poses)
-
+from crg import CRG
+from heuristic import FFRobHeuristic
+from rpg import ground_actions
+from rpg import clear_ground_cache
+from utils import path_clear_state
 
 class Planner:
-    def __init__(self, world):
+    """FFRob-style planner: EAS + CRG + RPG (delete-relaxed) heuristic.
+
+    The search follows the Fast-Forward scheme adapted to TAMP:
+
+      * a *best-first* open list prioritises states by f = g + h, where
+        h is the length of the relaxed plan extracted from the RPG
+        (H_FFRob);
+      * *helpful actions* — successors whose add-effects belong to the
+        first layer of the relaxed plan (H_FFRob,HA) — are expanded
+        first;
+      * successors are the full set of applicable grounded actions
+        (MOVE over the CRG between the sampled approach configurations
+        Q*, plus PICK and PLACE);
+      * if no planning goal is found within the expansion budget, the
+        CRG is re-seeded with twice the samples (up to 4 iterations).
+    """
+
+    def __init__(self, world, num_samples=40):
         self.world = world
-        self.crg = CRG(world, 40)
-        
-    def get_relaxed_cost(self, state):
-        
-        cost = 0
-        current_pos = state.robot_pos
-        temp_holding = state.holding
-        remaining_objs = {n: p for n, p in state.object_poses.items() 
-                         if np.linalg.norm(p - self.world.goals[n]) > 0.5}
-        
-        if temp_holding:
-            goal_pos = self.world.goals[temp_holding]
-            cost += np.linalg.norm(current_pos - goal_pos) + 1
-            current_pos = goal_pos
-        
-        for name, pos in remaining_objs.items():
-            cost += np.linalg.norm(current_pos - pos) + 1 # Pick
-            cost += np.linalg.norm(pos - self.world.goals[name]) + 1 # Place
-            current_pos = self.world.goals[name]
-            
-        return cost
+        self.num_samples = num_samples
+        self.crg = None
+        self.heuristic = None
 
-    def solve(self, start_state):
-        counter = itertools.count() 
-        
-        queue = [(self.get_relaxed_cost(start_state), next(counter), 0, start_state, [])]
+    def solve(self, start_state, max_iterations=4, max_nodes=640):
+        params = {'num_samples': self.num_samples}
+        for iteration in range(max_iterations):
+            print(f"  Iteration {iteration + 1}: CRG samples = {params['num_samples']}")
+            self.crg = CRG(self.world, params['num_samples'])
+            self.heuristic = FFRobHeuristic(self.crg, self.world,
+                                            self.world.goals)
+            clear_ground_cache()
+
+            plan = self._best_first_search(start_state)
+            if plan is not None:
+                return plan
+
+            params['num_samples'] = min(params['num_samples'] * 2,
+                                        max_nodes)
+        return None
+
+    # ------------------------------------------------------------------
+    # Best-first search (deferred-style) guided by the RPG heuristic.
+    # ------------------------------------------------------------------
+    def _best_first_search(self, start_state, max_expansions=30000):
+        counter = itertools.count()
+        h_start, _ = self.heuristic.compute(start_state)
+        if h_start == float('inf'):
+            print("  → Start state has infinite heuristic (goal unreachable)")
+            return None
+
+        # priority = (f, g, tiebreak) with f = g + h.
+        queue = [(h_start, 0, next(counter), start_state, [])]
         visited = set()
+        cache = {hash(start_state): (h_start, set())}
+        nodes_expanded = 0
 
-        while queue:
-            _, _, g, current_state, path = heapq.heappop(queue)
-            
+        while queue and nodes_expanded < max_expansions:
+            f, g, _, current_state, path = heapq.heappop(queue)
             state_hash = hash(current_state)
             if state_hash in visited:
                 continue
             visited.add(state_hash)
+            nodes_expanded += 1
 
-            if self.is_goal(current_state):
+            if self._is_goal(current_state):
+                print(f"  → Plan found after {nodes_expanded} expansions")
                 return path
 
-            for action_type, *params in self.get_successors(current_state):
-                next_state = self.apply_action_to_state(current_state, action_type, params)
-                if next_state and hash(next_state) not in visited:
-                    new_g = g + 1
-                    h = self.get_relaxed_cost(next_state)
-                    new_path = path + [(action_type, params)]
-                    heapq.heappush(queue, (new_g + h, next(counter), new_g, next_state, new_path))
+            h_cur, helpful_effects = self._heuristic_for(current_state,
+                                                         cache)
+            successors = self._get_successors(current_state)
+
+            helpful, other = [], []
+            for action in successors:
+                next_state = action.apply(current_state)
+                nh = hash(next_state)
+                if nh in visited:
+                    continue
+                h_next, _ = self._heuristic_for(next_state, cache)
+                if h_next == float('inf'):
+                    continue
+                g2 = g + getattr(action, 'cost', 1)
+                entry = (g2 + h_next, g2, next(counter), next_state,
+                         path + [action])
+                if any(e in helpful_effects
+                       for e in action.add_effects()):
+                    helpful.append(entry)
+                else:
+                    other.append(entry)
+
+            for entry in helpful + other:
+                heapq.heappush(queue, entry)
+
+        print(f"  → No plan found after {nodes_expanded} expansions")
         return None
 
-    def apply_action_to_state(self, state, action_type, params):
-        new_pos = state.robot_pos
-        new_holding = state.holding
-        new_poses = state.object_poses.copy()
+    def _heuristic_for(self, state, cache):
+        nh = hash(state)
+        if nh in cache:
+            return cache[nh]
+        res = self.heuristic.compute(state)
+        cache[nh] = res
+        return res
 
-        if action_type == "Move":
-            new_pos = params[0]
-        elif action_type == "Pick":
-            if new_holding is not None: return None
-            obj_name = params[0]
-            new_holding = obj_name
-            del new_poses[obj_name]
-        elif action_type == "Place":
-            if new_holding is None: return None
-            obj_name, target_pos = params[0], params[1]
-            new_holding = None
-            new_poses[obj_name] = target_pos
-            
-        return State(new_pos, new_holding, new_poses)
-
-    def is_goal(self, state):
-        if state.holding is not None: return False
-        for name, goal_pos in self.world.goals.items():
-            if name not in state.object_poses: return False
-            if np.linalg.norm(state.object_poses[name] - goal_pos) > 0.5:
-                return False
-        return True
-
-    def get_successors(self, state):
+    # ------------------------------------------------------------------
+    # Successor generation from the full grounded applicable action set.
+    # ------------------------------------------------------------------
+    def _get_successors(self, state):
         successors = []
-        curr_pos = state.robot_pos
-        
-        curr_idx = self.crg.add_node(curr_pos)
-        for neigh_idx in self.crg.edges[curr_idx]:
-            target_pos = self.crg.nodes[neigh_idx]
-            if self.world_is_path_clear(curr_pos, target_pos, state.object_poses, state.holding):
-                successors.append(("Move", target_pos))
+        actions, qstar, pick_cfg, place_cfg = ground_actions(
+            self.crg, self.world, state, self.world.goals)
 
-        if state.holding is None:
-            for name, pos in state.object_poses.items():
-                if np.linalg.norm(curr_pos - pos) < 1.4:
-                    successors.append(("Pick", name))
+        # Map approach base -> object we are allowed to graze (pick target)
+        pick_target = {}
+        for obj, approaches in pick_cfg.items():
+            for base, _, _ in approaches:
+                pick_target[tuple(np.round(base, 2))] = obj
 
-        if state.holding is not None:
-            goal_pos = self.world.goals[state.holding]
-            if np.linalg.norm(curr_pos - goal_pos) < 1.4:
-                successors.append(("Place", state.holding, goal_pos))
+        seen_targets = set()
+        for action in actions:
+            if action.name == "Move":
+                if not np.allclose(state.robot_pos,
+                                action.bindings['from_config'],
+                                atol=0.1):
+                    continue
+                target = action.bindings['to_config']
+                target_key = tuple(np.round(target, 2))
+                if target_key in seen_targets:
+                    continue
+
+                ignore = set()
+                if target_key in pick_target:
+                    ignore.add(pick_target[target_key])
+
+                # Cheap reject first (same model as Reachable)
+                if not self.crg.is_connected(state.robot_pos, target, state):
+                    # still try with ignore for pick approaches
+                    if not ignore:
+                        continue
+                
+                path = self.crg.find_path(state.robot_pos, target, state,
+                                          ignore_objects=ignore)
+                if path is None:
+                    continue
+
+                held = state.holding is not None
+                buf = 0.2 if held else 0.0
+                ok = True
+                for a, b in zip(path[:-1], path[1:]):
+                    if not path_clear_state(self.world, state, a, b, buf):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+
+                seen_targets.add(target_key)
+                action.cost = 1
+                action.bindings = dict(action.bindings)
+                action.bindings['path'] = [np.asarray(p).copy() for p in path]
+                successors.append(action)
+
+            else:
+                if action.applicable(state, crg=self.crg):
+                    action.cost = 1
+                    successors.append(action)
+
         return successors
 
-
-    def world_is_path_clear(self, start, end, object_poses, state_holding=None):
-        from shapely.geometry import LineString, box
-        
-        robot_at_end = box(end[0]-0.35, end[1]-0.35, end[0]+0.35, end[1]+0.35)
-        
-        for name, pos in object_poses.items():
-            if name == state_holding: continue
-            
-            obj_poly = box(pos[0]-0.4, pos[1]-0.4, pos[0]+0.4, pos[1]+0.4)
-            
-            if robot_at_end.intersects(obj_poly):
+    def _is_goal(self, state):
+        if state.holding is not None:
+            return False
+        for name, goal_pos in self.world.goals.items():
+            obj_val = state.vars.get(name)
+            if obj_val is None:
                 return False
-                
-            line = LineString([start, end])
-            if line.intersects(obj_poly):
+            if not np.allclose(obj_val, goal_pos, atol=0.5):
                 return False
-                
         return True
