@@ -3,6 +3,16 @@ from collections import OrderedDict
 
 
 class State:
+    """
+    Symbolic state for the EAS / FFRob planner.
+
+    Variables:
+        vr  – robot base SE(2)  [x, y, θ]
+        vh  – name of held object or None
+        <obj> – (x, y) of each object (z is stored in the World, not in State
+                 because the symbolic planner only cares about XY placement)
+    """
+
     def __init__(self, vars_dict):
         self.vars = {}
         for k, v in vars_dict.items():
@@ -14,7 +24,14 @@ class State:
 
     @classmethod
     def from_world(cls, robot_pos, holding, object_poses):
-        vars_dict = {'vr': np.array(robot_pos).flatten(), 'vh': holding}
+        """
+        robot_pos may be (x,y) or (x,y,θ).
+        object_poses is the world.objects dict (or a plain name→pos map).
+        """
+        rp = np.asarray(robot_pos).flatten()
+        if len(rp) == 2:
+            rp = np.array([rp[0], rp[1], 0.0])
+        vars_dict = {'vr': rp, 'vh': holding}
         for name, obj in object_poses.items():
             if isinstance(obj, dict) and 'pos' in obj:
                 vars_dict[name] = np.array(obj['pos']).flatten()
@@ -52,7 +69,12 @@ class State:
         for k in sorted(self.vars.keys()):
             v = self.vars[k]
             if isinstance(v, np.ndarray):
-                pieces.append((k, tuple(np.round(v, 2))))
+                # θ is discretised more coarsely
+                if k == 'vr' and len(v) >= 3:
+                    pieces.append((k, (round(v[0], 2), round(v[1], 2),
+                                       round(v[2], 1))))
+                else:
+                    pieces.append((k, tuple(np.round(v, 2))))
             else:
                 pieces.append((k, v))
         self._hash = hash(tuple(pieces))
@@ -67,8 +89,15 @@ class State:
             v1 = self.vars[k]
             v2 = other.vars[k]
             if isinstance(v1, np.ndarray) and isinstance(v2, np.ndarray):
-                if not np.allclose(v1, v2, atol=0.1):
+                atol = 0.15 if k == 'vr' else 0.1
+                if not np.allclose(v1[:2], v2[:2], atol=atol):
                     return False
+                if len(v1) > 2 and len(v2) > 2:
+                    # angle difference
+                    da = abs(v1[2] - v2[2])
+                    da = min(da, 2 * np.pi - da)
+                    if da > 0.3:
+                        return False
             elif v1 != v2:
                 return False
         return True

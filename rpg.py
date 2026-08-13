@@ -11,7 +11,7 @@ from action_schema import (
 GOAL_KEY = object()
 
 # PositionFree / Near matching tolerances (mirror predicates.py).
-FREE_TOL = 0.8
+FREE_TOL = 0.12   # semi-3D: real cube ~4 cm
 
 # Memoisation of grounded action sets per state: ground_actions is the
 # most expensive per-state step (IK + approach-trajectory checks), and
@@ -77,8 +77,9 @@ class _RPAction:
 
 
 def _dist(a, b):
-    a = np.asarray(a).flatten()
-    b = np.asarray(b).flatten()
+    """XY distance only (ignore z / extra dims)."""
+    a = np.asarray(a).flatten()[:2]
+    b = np.asarray(b).flatten()[:2]
     return float(np.linalg.norm(a - b))
 
 def clear_ground_cache():
@@ -115,8 +116,8 @@ def _static_components(crg):
     return comp
 
 
-def ground_actions(crg, world, state, goals, pickup_radius=1.8,
-                   place_radius=1.4):
+def ground_actions(crg, world, state, goals, pickup_radius=0.60,
+                   place_radius=0.55):
     def _pose_sig(state):
         items = []
         for k in sorted(state.object_poses):
@@ -137,18 +138,25 @@ def ground_actions(crg, world, state, goals, pickup_radius=1.8,
         for obj, pose in state.object_poses.items():
             if pose is None:
                 continue
+            # try to get z from world if available
+            tz = 0.22
+            if hasattr(world, 'objects') and obj in getattr(world, 'objects', {}):
+                tz = world.objects[obj].get('z', 0.22)
             approaches = sample_approach_configs(crg, world, pose,
                                                 exclude=(obj,),
-                                                object_poses=state.object_poses)
+                                                object_poses=state.object_poses,
+                                                target_z=tz)
             if approaches:
                 pick_approaches[obj] = approaches
         for obj, goal in goals.items():
             goal = np.asarray(goal).flatten()
             exclude = tuple(o for o, p in state.object_poses.items()
-                            if p is not None and _dist(p, goal) < 1.2)
+                            if p is not None and _dist(p, goal) < 0.25)
+            tz = float(goal[2]) if len(goal) > 2 else 0.22
             approaches = sample_approach_configs(crg, world, goal,
                                                 exclude=exclude,
-                                                object_poses=state.object_poses)
+                                                object_poses=state.object_poses,
+                                                target_z=tz)
             if approaches:
                 place_approaches[obj] = approaches
         _ground_cache[pose_key] = (pick_approaches, place_approaches)
@@ -192,7 +200,7 @@ def ground_actions(crg, world, state, goals, pickup_radius=1.8,
             }))
 
     for obj, approaches in place_approaches.items():
-        goal = np.asarray(goals[obj]).flatten()
+        goal = np.asarray(goals[obj]).flatten()[:2]  # XY only for symbolic pose
         for base, arm_q, grasp in approaches:
             actions.append(GroundAction(PLACE_SCHEMA, {
                 "obj": obj, "pose": goal.copy(), "config": base.copy(),
@@ -291,8 +299,8 @@ class RelaxedPlanningGraph:
     first-layer effects of that relaxed plan.
     """
 
-    def __init__(self, crg, world, goals, pickup_radius=1.8,
-                 place_radius=1.4):
+    def __init__(self, crg, world, goals, pickup_radius=0.60,
+                 place_radius=0.55):
         self.crg = crg
         self.world = world
         self.goals = goals
@@ -326,7 +334,8 @@ class RelaxedPlanningGraph:
         goal_conds = [("eq", "vh", None)]
         for obj, goal in self.goals.items():
             if obj in state.vars:
-                goal_conds.append(("eq", obj, _norm_val(goal)))
+                # goals may be (x,y,z); symbolic state stores only (x,y)
+                goal_conds.append(("eq", obj, _norm_val(np.asarray(goal).flatten()[:2])))
 
         qnorm = {_norm_val(q): i for i, q in enumerate(qstar)}
         rp_actions = []

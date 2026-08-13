@@ -13,8 +13,8 @@ class FFRobHeuristic:
     (H_FFRob,HA, section 7.4).
     """
 
-    def __init__(self, crg, world, goals, pickup_radius=1.8,
-                 place_radius=1.4):
+    def __init__(self, crg, world, goals, pickup_radius=0.60,
+                 place_radius=0.55):
         self.crg = crg
         self.world = world
         self.goals = goals

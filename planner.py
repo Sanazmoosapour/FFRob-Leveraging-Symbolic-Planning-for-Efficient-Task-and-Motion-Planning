@@ -130,9 +130,9 @@ class Planner:
         seen_targets = set()
         for action in actions:
             if action.name == "Move":
-                if not np.allclose(state.robot_pos,
-                                action.bindings['from_config'],
-                                atol=0.1):
+                rp = np.asarray(state.robot_pos).flatten()
+                fc = np.asarray(action.bindings['from_config']).flatten()
+                if not np.allclose(rp[:2], fc[:2], atol=0.12):
                     continue
                 target = action.bindings['to_config']
                 target_key = tuple(np.round(target, 2))
@@ -155,7 +155,7 @@ class Planner:
                     continue
 
                 held = state.holding is not None
-                buf = 0.2 if held else 0.0
+                buf = 0.05 if held else 0.0
                 ok = True
                 for a, b in zip(path[:-1], path[1:]):
                     if not path_clear_state(self.world, state, a, b, buf):
@@ -184,6 +184,6 @@ class Planner:
             obj_val = state.vars.get(name)
             if obj_val is None:
                 return False
-            if not np.allclose(obj_val, goal_pos, atol=0.5):
+            if not np.allclose(obj_val[:2], np.asarray(goal_pos).flatten()[:2], atol=0.12):
                 return False
         return True

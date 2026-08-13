@@ -17,7 +17,15 @@ class AtRobot(Predicate):
 
     def holds(self, state, params, crg=None):
         pos = np.array(params[0]).flatten()
-        return np.allclose(state.vars['vr'], pos, atol=0.1)
+        vr = np.asarray(state.vars['vr']).flatten()
+        if not np.allclose(vr[:2], pos[:2], atol=0.12):
+            return False
+        if len(vr) > 2 and len(pos) > 2:
+            da = abs(vr[2] - pos[2])
+            da = min(da, 2 * np.pi - da)
+            if da > 0.5:
+                return False
+        return True
 
 
 class At(Predicate):
@@ -78,17 +86,17 @@ class PositionFree(Predicate):
                 continue
             if var_val is None:
                 continue
-            if np.allclose(var_val, pos, atol=0.8):
+            if np.allclose(var_val[:2], np.asarray(pos).flatten()[:2], atol=0.12):
                 return False
         return True
 
 
 class Near(Predicate):
-    def __init__(self, threshold=1.8):
+    def __init__(self, threshold=0.60):
         super().__init__("Near")
         self.threshold = threshold
 
     def holds(self, state, params, crg=None):
-        from_pos = np.array(params[0]).flatten()
-        to_pos = np.array(params[1]).flatten()
+        from_pos = np.array(params[0]).flatten()[:2]
+        to_pos = np.array(params[1]).flatten()[:2]
         return np.linalg.norm(from_pos - to_pos) < self.threshold

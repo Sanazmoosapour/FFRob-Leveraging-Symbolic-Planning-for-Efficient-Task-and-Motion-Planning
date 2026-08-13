@@ -1,0 +1,20 @@
+services:
+  tb3:
+    build: .
+    image: tb3-humble-waffle
+    container_name: tb3
+    network_mode: host
+    privileged: true
+    environment:
+      - DISPLAY=${DISPLAY}
+      - QT_X11_NO_MITSHM=1
+      - TURTLEBOT3_MODEL=waffle_pi
+      - ROS_DOMAIN_ID=30
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${HOME}/.Xauthority:/root/.Xauthority:rw
+      # مپ کردن کامل پوشه پروژه جاری به داخل کانتینر در مسیر /root/tamp_project
+      - .:/root/tamp_project
+    stdin_open: true
+    tty: true
+    command: bash
