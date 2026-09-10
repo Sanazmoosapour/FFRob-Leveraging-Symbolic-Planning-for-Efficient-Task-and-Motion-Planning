@@ -1,0 +1,106 @@
+<?xml version="1.0" ?>
+<sdf version="1.6">
+  <world name="tamp_world">
+    <gravity>0 0 -9.8</gravity>
+
+    <include>
+      <uri>model://ground_plane</uri>
+    </include>
+    <include>
+      <uri>model://sun</uri>
+    </include>
+
+    <plugin name="gazebo_ros_state" filename="libgazebo_ros_state.so">
+      <ros>
+        <namespace>/gazebo</namespace>
+      </ros>
+      <update_rate>50.0</update_rate>
+    </plugin>
+
+    <model name="table_a">
+      <static>true</static>
+      <pose>1.0 0.0 0.1 0 0 0</pose>
+      <link name="table_a_link">
+        <collision name="collision">
+          <geometry>
+            <box><size>0.4 0.4 0.2</size></box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box><size>0.4 0.4 0.2</size></box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.30 0.12 1</ambient>
+            <diffuse>0.70 0.42 0.18 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="table_b">
+      <static>true</static>
+      <pose>0.0 1.0 0.1 0 0 0</pose>
+      <link name="table_b_link">
+        <collision name="collision">
+          <geometry>
+            <box><size>0.4 0.4 0.2</size></box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box><size>0.4 0.4 0.2</size></box>
+          </geometry>
+          <material>
+            <ambient>0.12 0.30 0.55 1</ambient>
+            <diffuse>0.18 0.42 0.70 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="red_cube">
+      <pose>0.88 0.0 0.22 0 0 0</pose>
+      <link name="red_cube_link">
+        <inertial>
+          <mass>0.02</mass>
+          <inertia>
+            <ixx>0.000005333</ixx>
+            <iyy>0.000005333</iyy>
+            <izz>0.000005333</izz>
+          </inertia>
+        </inertial>
+        <collision name="collision">
+          <geometry>
+            <box><size>0.04 0.04 0.04</size></box>
+          </geometry>
+          <surface>
+            <friction>
+              <ode>
+                <mu>1.0</mu>
+                <mu2>1.0</mu2>
+              </ode>
+            </friction>
+            <contact>
+              <ode>
+                <kp>100000</kp>
+                <kd>100</kd>
+                <max_vel>0.01</max_vel>
+                <min_depth>0.0005</min_depth>
+              </ode>
+            </contact>
+          </surface>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box><size>0.04 0.04 0.04</size></box>
+          </geometry>
+          <material>
+            <ambient>0.8 0.0 0.0 1</ambient>
+            <diffuse>1.0 0.0 0.0 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>

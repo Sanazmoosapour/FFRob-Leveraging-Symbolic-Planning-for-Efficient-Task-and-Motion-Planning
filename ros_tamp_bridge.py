@@ -82,7 +82,7 @@ def norm_angle(a):
 
 
 class TAMPBridge(Node):
-    def __init__(self, grasp_mode='both', cube_name='red_cube'):
+    def __init__(self, grasp_mode='both', cube_name='red_cube', cube_width=0.04):
         super().__init__('tamp_bridge')
         if grasp_mode not in _GRASP_MODES:
             raise ValueError(
@@ -90,6 +90,9 @@ class TAMPBridge(Node):
                 f'expected one of {sorted(_GRASP_MODES)}')
         self.grasp_mode = _GRASP_MODES[grasp_mode]
         self.cube_name = cube_name
+        if cube_width <= 0.0:
+            raise ValueError('cube_width must be positive')
+        self.cube_width = float(cube_width)
         self.holding = None
 
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
@@ -434,7 +437,11 @@ class TAMPBridge(Node):
         return self.set_gripper(rm.GRIPPER_OPEN, 10.0, 'open')
 
     def close_gripper(self):
-        return self.set_gripper(rm.GRIPPER_CLOSED, 10.0, 'close')
+        position = rm.gripper_position_for_width(self.cube_width)
+        self.get_logger().info(
+            f'close: target finger gap {rm.gripper_gap(position):.3f} m '
+            f'for {self.cube_width:.3f} m cube')
+        return self.set_gripper(position, 10.0, 'close')
 
     # ------------------------------------------------------------------
     # kinematic attach (Gazebo)

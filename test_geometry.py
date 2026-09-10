@@ -15,13 +15,16 @@ code drive into a table or fail to grasp.
 """
 
 import math
+from pathlib import Path
 import sys
+import xml.etree.ElementTree as ET
 
 import numpy as np
 
 import robot_model as rm
-from main_tamp_solver import (build_world, CUBE_START, CUBE_GOAL, CUBE_Z,
-                              TABLE_SIZE, TABLE_A)
+from main_tamp_solver import (build_world, CUBE_NAME, CUBE_START, CUBE_GOAL,
+                              CUBE_SIZE, CUBE_Z, TABLE_SIZE, TABLE_TOP,
+                              TABLE_A, TABLE_B)
 
 FAILURES = []
 
@@ -54,6 +57,64 @@ def test_constants():
           f'{rm.MAX_REACH_FROM_BASE:.4f}')
     check('travel posture is inside the joint limits',
           rm.within_limits(rm.Q_TRAVEL), str(np.round(rm.Q_TRAVEL, 3)))
+    check('open gripper clears the 40 mm cube',
+          rm.gripper_gap(rm.GRIPPER_OPEN) > CUBE_SIZE,
+          f'{rm.gripper_gap(rm.GRIPPER_OPEN):.3f} m gap')
+    check('closed gripper can contact the 40 mm cube',
+          rm.gripper_gap(rm.GRIPPER_CLOSED) < CUBE_SIZE,
+          f'{rm.gripper_gap(rm.GRIPPER_CLOSED):.3f} m gap')
+    grasp_position = rm.gripper_position_for_width(CUBE_SIZE)
+    grasp_gap = rm.gripper_gap(grasp_position)
+    check('cube grasp uses only a small preload',
+          0.0 < CUBE_SIZE - grasp_gap <= 0.002,
+          f'{grasp_gap:.3f} m gap for {CUBE_SIZE:.3f} m cube')
+    check('cube grasp does not use the empty-hand close limit',
+          grasp_position > rm.GRIPPER_CLOSED,
+          f'{grasp_position:+.4f} m joint target')
+
+
+def test_gazebo_world_matches_planner():
+    section('1b. Gazebo world matches the planner scene')
+    world_file = Path(__file__).parent / 'worlds' / 'tamp_world.world'
+    check('Gazebo world file exists', world_file.is_file(), str(world_file))
+    if not world_file.is_file():
+        return
+
+    root = ET.parse(world_file).getroot()
+    models = {m.attrib['name']: m for m in root.findall('.//model')}
+    for name in ('table_a', 'table_b', CUBE_NAME):
+        check(f'world contains model {name}', name in models)
+    if not all(name in models for name in ('table_a', 'table_b', CUBE_NAME)):
+        return
+
+    def pose(name):
+        return np.fromstring(models[name].findtext('pose'), sep=' ')
+
+    check('table A pose matches planner',
+          np.allclose(pose('table_a')[:3], [*TABLE_A, TABLE_TOP / 2]))
+    check('table B pose matches planner',
+          np.allclose(pose('table_b')[:3], [*TABLE_B, TABLE_TOP / 2]))
+    check('red cube starts at the planned pose',
+          np.allclose(pose(CUBE_NAME)[:3], CUBE_START))
+
+    cube_size = np.fromstring(
+        models[CUBE_NAME].findtext('./link/collision/geometry/box/size'),
+        sep=' ')
+    check('red cube is 40 mm on every side',
+          np.allclose(cube_size, [CUBE_SIZE] * 3), str(cube_size))
+
+    contact_ode = models[CUBE_NAME].find('./link/collision/surface/contact/ode')
+    check('cube contact correction speed is capped',
+          contact_ode is not None
+          and float(contact_ode.findtext('max_vel')) <= 0.01)
+    check('cube contact is damped',
+          contact_ode is not None
+          and float(contact_ode.findtext('kd')) >= 100.0)
+
+    plugins = {p.attrib.get('name'): p.attrib.get('filename')
+               for p in root.findall('.//plugin')}
+    check('Gazebo state service is enabled for grasp pinning',
+          plugins.get('gazebo_ros_state') == 'libgazebo_ros_state.so')
 
 
 def test_fk_ik_roundtrip():
@@ -398,6 +459,7 @@ def main():
     print('FFRob geometry self-check')
     print('=' * 62)
     test_constants()
+    test_gazebo_world_matches_planner()
     test_fk_ik_roundtrip()
     test_table_centre_is_unreachable()
     test_chosen_cube_positions_are_reachable()

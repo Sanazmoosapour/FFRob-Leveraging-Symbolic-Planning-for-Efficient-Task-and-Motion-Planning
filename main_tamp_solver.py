@@ -336,7 +336,8 @@ def main():
 
     print('\nconnecting to Gazebo...')
     rclpy.init()
-    bridge = TAMPBridge(grasp_mode=args.grasp_mode, cube_name=CUBE_NAME)
+    bridge = TAMPBridge(grasp_mode=args.grasp_mode, cube_name=CUBE_NAME,
+                        cube_width=CUBE_SIZE)
     try:
         if not bridge.wait_ready():
             print('Bridge never became ready -- is the simulation running?')

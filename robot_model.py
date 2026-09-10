@@ -117,14 +117,34 @@ JOINT_UPPER = np.array([JOINT_LIMITS[n][1] for n in JOINT_NAMES])
 GRIPPER_JOINT = 'gripper_left_joint'
 #: prismatic, limits (-0.010, 0.019); finger origins at y = +/-0.021.
 GRIPPER_OPEN = 0.010
-GRIPPER_CLOSED = 0.008
+GRIPPER_CLOSED = -0.010
 #: Half-gap between the fingers as a function of the joint value.
 GRIPPER_FINGER_Y0 = 0.021
+#: Total compression requested when closing around an object.
+GRIPPER_PRELOAD = 0.001
 
 
 def gripper_gap(joint_value):
     """Distance between the two finger pads, in metres."""
     return 2.0 * (GRIPPER_FINGER_Y0 + joint_value)
+
+
+def gripper_position_for_width(width, preload=GRIPPER_PRELOAD):
+    """Return a safe joint target for gripping an object of the given width.
+
+    Closing to the empty-hand limit while an object is between the fingers
+    creates deep collision penetration in Gazebo.  The contact solver then
+    releases that stored energy by throwing the object.  Stop at the object
+    width with a small preload instead.
+    """
+    width = float(width)
+    preload = float(preload)
+    if width <= 0.0:
+        raise ValueError('grasp width must be positive')
+    if preload < 0.0 or preload >= width:
+        raise ValueError('gripper preload must be non-negative and less than width')
+    joint_value = (width - preload) / 2.0 - GRIPPER_FINGER_Y0
+    return float(np.clip(joint_value, GRIPPER_CLOSED, GRIPPER_OPEN))
 
 
 #: Named postures from the MoveIt SRDF.

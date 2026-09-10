@@ -187,7 +187,8 @@ def main():
 
     rclpy.init()
     bridge = TAMPBridge(grasp_mode=args.grasp_mode,
-                        cube_name=mts.CUBE_NAME)
+                        cube_name=mts.CUBE_NAME,
+                        cube_width=mts.CUBE_SIZE)
     rows = []
     try:
         if not bridge.wait_ready():
