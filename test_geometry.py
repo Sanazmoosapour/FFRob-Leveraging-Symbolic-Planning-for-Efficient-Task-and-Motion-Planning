@@ -63,6 +63,14 @@ def test_constants():
     check('closed gripper can contact the 40 mm cube',
           rm.gripper_gap(rm.GRIPPER_CLOSED) < CUBE_SIZE,
           f'{rm.gripper_gap(rm.GRIPPER_CLOSED):.3f} m gap')
+    grasp_position = rm.gripper_position_for_width(CUBE_SIZE)
+    grasp_gap = rm.gripper_gap(grasp_position)
+    check('cube grasp uses only a small preload',
+          0.0 < CUBE_SIZE - grasp_gap <= 0.002,
+          f'{grasp_gap:.3f} m gap for {CUBE_SIZE:.3f} m cube')
+    check('cube grasp does not use the empty-hand close limit',
+          grasp_position > rm.GRIPPER_CLOSED,
+          f'{grasp_position:+.4f} m joint target')
 
 
 def test_gazebo_world_matches_planner():
@@ -94,6 +102,14 @@ def test_gazebo_world_matches_planner():
         sep=' ')
     check('red cube is 40 mm on every side',
           np.allclose(cube_size, [CUBE_SIZE] * 3), str(cube_size))
+
+    contact_ode = models[CUBE_NAME].find('./link/collision/surface/contact/ode')
+    check('cube contact correction speed is capped',
+          contact_ode is not None
+          and float(contact_ode.findtext('max_vel')) <= 0.01)
+    check('cube contact is damped',
+          contact_ode is not None
+          and float(contact_ode.findtext('kd')) >= 100.0)
 
     plugins = {p.attrib.get('name'): p.attrib.get('filename')
                for p in root.findall('.//plugin')}
