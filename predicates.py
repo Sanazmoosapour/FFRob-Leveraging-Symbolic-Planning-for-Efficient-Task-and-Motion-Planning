@@ -1,5 +1,7 @@
 import numpy as np
 
+import robot_model
+
 class Predicate:
     def __init__(self, name):
         self.name = name
@@ -92,11 +94,35 @@ class PositionFree(Predicate):
 
 
 class Near(Predicate):
-    def __init__(self, threshold=0.60):
+    """True iff the arm can actually reach the pose from the base config.
+
+    The old version tested ``distance < 0.60``, more than twice the
+    OpenManipulator-X's real 0.300 m reach from ``base_link``.  That made
+    Pick and Place look applicable at base poses where the gripper could
+    never touch the object, so the planner happily returned plans the
+    robot could not execute.
+
+    When the base config carries a yaw and the pose carries a height we
+    run the true 4-DOF IK; otherwise we fall back to a radial bound.
+    """
+
+    #: Distance from base_link within which a target may be reachable.
+    MAX_DIST = robot_model.MAX_REACH_FROM_BASE
+
+    def __init__(self, threshold=None):
         super().__init__("Near")
-        self.threshold = threshold
+        self.threshold = self.MAX_DIST if threshold is None else threshold
 
     def holds(self, state, params, crg=None):
-        from_pos = np.array(params[0]).flatten()[:2]
-        to_pos = np.array(params[1]).flatten()[:2]
-        return np.linalg.norm(from_pos - to_pos) < self.threshold
+        frm = np.asarray(params[0]).flatten()
+        to = np.asarray(params[1]).flatten()
+
+        if np.linalg.norm(frm[:2] - to[:2]) > self.threshold:
+            return False
+
+        if len(frm) > 2 and len(to) > 2:
+            base = (float(frm[0]), float(frm[1]), float(frm[2]))
+            target = np.array([to[0], to[1], to[2]])
+            q, _ = robot_model.best_ik(target, base)
+            return q is not None
+        return True

@@ -1,6 +1,6 @@
 import heapq
 import itertools
-from collections import deque
+from collections import deque, defaultdict
 from sampling import sample_approach_configs, pose_key
 import numpy as np
 
@@ -64,7 +64,7 @@ class ActionNode:
 
 class _RPAction:
     """A grounded action together with its symbolic conditions and
-    add-effects, as required by COMPUTE-COSTS / EXTRACT-RELAVED-PLAN."""
+    add-effects, as required by COMPUTE-COSTS / EXTRACT-RELAXED-PLAN."""
     __slots__ = ("action", "conditions", "effects")
 
     def __init__(self, action, conditions, effects):
@@ -94,7 +94,19 @@ def _away(value, pos):
 
 def _static_components(crg):
     """Connected components of the CRG considering only fixed obstacles
-    (tables); movable objects are ignored, as in S-MOVE."""
+    (tables); movable objects are ignored, as in S-MOVE.
+
+    Delegates to :meth:`crg.CRG.static_components`, which caches the
+    labelling against the roadmap's topology version.  Keeping one
+    implementation matters: ``CRG.bridge_components`` repairs exactly this
+    graph, and ``CRG.nearest_node`` consults it, so a second copy here
+    could disagree with the roadmap it is meant to describe.  The inline
+    BFS is retained only for objects that do not provide the method.
+    """
+    method = getattr(crg, 'static_components', None)
+    if method is not None:
+        return method()
+
     nodes = crg.nodes
     comp = {}
     cid = 0
@@ -116,13 +128,39 @@ def _static_components(crg):
     return comp
 
 
-def ground_actions(crg, world, state, goals, pickup_radius=0.60,
-                   place_radius=0.55):
+def ground_actions(crg, world, state, goals):
+    """Ground PICK / PLACE / MOVE over the sampled discretisation.
+
+    There is deliberately no ``pickup_radius``/``place_radius`` here.  The
+    old signature took both (0.60 / 0.55 m) and never used them, which
+    made it look as though grasp feasibility were a radius test.  It is
+    not: ``sampling.sample_approach_configs`` decides reachability with
+    the real 4-DOF IK and the real footprint (``robot_model``), which is
+    the paper's S-PICK-PLACE / S-IK (section 8.1).
+
+    **Placement regions (opt-in).**  By default the only pose an object
+    can be placed at is its own goal, which makes a cyclic blocking
+    relation unsolvable -- there is no legal "put it down over there for
+    a moment".  A world may declare extra placement poses::
+
+        world.placement_regions = [np.array([x, y, z]), ...]
+
+    and any object may then be placed at any of them.  A world that does
+    not set the attribute is grounded exactly as before:
+    ``getattr(world, 'placement_regions', ())`` is empty, the loop body
+    never runs, and not one extra action is emitted.  This is the
+    paper's S-PICK-PLACE applied to a placement *region* (section 8.1)
+    rather than to a single goal pose -- restricted here to a small
+    enumerated set instead of a continuous sampler.
+    """
     def _pose_sig(state):
         items = []
         for k in sorted(state.object_poses):
             v = state.object_poses[k]
-            items.append((k, None if v is None else tuple(np.round(v, 2))))
+            if v is None or (isinstance(v, np.ndarray) and getattr(v, 'dtype', None) == object):
+                items.append((k, None))
+            else:
+                items.append((k, tuple(np.round(np.asarray(v).flatten(), 2))))
         return (tuple(items), state.holding)
 
     pose_key = (id(crg), _pose_sig(state))
@@ -131,10 +169,11 @@ def ground_actions(crg, world, state, goals, pickup_radius=0.60,
     robot = np.asarray(state.robot_pos).flatten()
 
     if cached_approaches is not None:
-        pick_approaches, place_approaches = cached_approaches
+        pick_approaches, place_approaches, region_approaches = cached_approaches
     else:
         pick_approaches = {}
         place_approaches = {}
+        region_approaches = []
         for obj, pose in state.object_poses.items():
             if pose is None:
                 continue
@@ -159,7 +198,21 @@ def ground_actions(crg, world, state, goals, pickup_radius=0.60,
                                                 target_z=tz)
             if approaches:
                 place_approaches[obj] = approaches
-        _ground_cache[pose_key] = (pick_approaches, place_approaches)
+        # Opt-in extra placement poses; empty for every world that does
+        # not declare them, so nothing below this line runs by default.
+        for region in getattr(world, 'placement_regions', ()):
+            region = np.asarray(region).flatten()
+            exclude = tuple(o for o, p in state.object_poses.items()
+                            if p is not None and _dist(p, region) < 0.25)
+            tz = float(region[2]) if len(region) > 2 else 0.22
+            approaches = sample_approach_configs(crg, world, region,
+                                                exclude=exclude,
+                                                object_poses=state.object_poses,
+                                                target_z=tz)
+            if approaches:
+                region_approaches.append((region.copy(), approaches))
+        _ground_cache[pose_key] = (pick_approaches, place_approaches,
+                                   region_approaches)
 
     # ----- always rebuild Q* + MOVE from the *current* robot -----
     seen = {}
@@ -173,6 +226,9 @@ def ground_actions(crg, world, state, goals, pickup_radius=0.60,
         for base, _, _ in approaches:
             add_cfg(base)
     for approaches in place_approaches.values():
+        for base, _, _ in approaches:
+            add_cfg(base)
+    for _, approaches in region_approaches:
         for base, _, _ in approaches:
             add_cfg(base)
     qstar = list(seen.values())
@@ -206,6 +262,21 @@ def ground_actions(crg, world, state, goals, pickup_radius=0.60,
                 "obj": obj, "pose": goal.copy(), "config": base.copy(),
                 "arm_q": arm_q, "grasp": grasp,
             }))
+
+    # Temporary relocations.  These have to be grounded for *every*
+    # object rather than only the held one: the relaxed planning graph
+    # reasons about a state in which Holding(o) is merely achievable, so
+    # if the escape route is not in the action set the heuristic cannot
+    # see it and the cycle looks like a dead end.  PLACE's own
+    # Holding(o) precondition filters them during the real search.
+    for region, approaches in region_approaches:
+        pose = region[:2]
+        for obj in state.object_poses:
+            for base, arm_q, grasp in approaches:
+                actions.append(GroundAction(PLACE_SCHEMA, {
+                    "obj": obj, "pose": pose.copy(), "config": base.copy(),
+                    "arm_q": arm_q, "grasp": grasp,
+                }))
     
     # if len(pick_approaches) + len(place_approaches) > 0:
     #     print("  [ground] picks:",
@@ -228,68 +299,114 @@ def ground_actions(crg, world, state, goals, pickup_radius=0.60,
 # in S.  This is the 2D analogue of TEST-OBJ / TEST-GRASP.
 # ======================================================================
 
-def _reach_tables(crg, world, state, objects, qstar, masks):
-    """reach[mask][(i, j)] == True iff qstar[i] ~ qstar[j] are connected
-    in the CRG when exactly the objects in 'mask' are removed."""
-    nodes = crg.nodes
-    edges = crg.edges
+class ReachOracle:
+    """Lazy, incremental TEST-REACHABLE (FFRob figures 18 and 19).
 
-    obj_block = {}
-    for oi, obj in enumerate(objects):
-        pose = state.object_poses.get(obj)
-        if pose is None:
-            continue
-        blocked = set()
-        for i, nbs in edges.items():
+    ``oracle[mask][(i, j)]`` is True iff ``qstar[i]`` and ``qstar[j]`` are
+    connected in the CRG when exactly the objects named by ``mask`` have
+    been removed from the universe.
+
+    The previous implementation enumerated **all** ``2**m`` removal
+    subsets up front and ran a fresh BFS for each one.  The paper does
+    not do that.  Section 8.4 is explicit that the reachability tests are
+    evaluated *lazily* -- only for the subsets COMPUTE-COSTS actually
+    asks about -- and *incrementally*: because the relaxed state only
+    ever gains ``None`` values, the removal set grows monotonically, so
+    edges are only ever **unblocked**, never re-blocked.  That is exactly
+    what an incremental union-find gives you (figure 19), and it turns an
+    exponential precomputation into work proportional to the number of
+    edges that actually open up.
+
+    The per-edge blocking conditions are computed once and cached on the
+    edge, which is the paper's "conditional" roadmap: each edge stores
+    the set of objects whose removal would make it traversable.
+    """
+
+    def __init__(self, crg, world, state, objects, qstar):
+        self.crg = crg
+        self.objects = objects
+        self.qstar_idx = [crg.nearest_node(q) for q in qstar]
+
+        nodes = crg.nodes
+        # Unique undirected edges, each labelled with the bitmask of
+        # objects that must be removed before it can be traversed.  An
+        # edge blocked by a table is dropped outright: no object removal
+        # can ever open it.
+        self.by_req = defaultdict(list)
+        seen = set()
+        for i, nbs in crg.edges.items():
             for j in nbs:
-                edge = crg.get_edge(i, j)
+                key = (i, j) if i < j else (j, i)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if crg.edge_blocked_by_table(nodes, key[0], key[1]):
+                    continue
+                edge = crg.get_edge(key[0], key[1])
                 if edge is None:
                     continue
-                if edge.is_blocked(nodes, world, state.holding, obj, pose):
-                    blocked.add((i, j))
-        obj_block[oi] = blocked
-
-    table_block = set()
-    for i, nbs in edges.items():
-        for j in nbs:
-            if crg.edge_blocked_by_table(nodes, i, j):
-                table_block.add((i, j))
-
-    qstar_idx = [crg.nearest_node(q) for q in qstar]
-    reach = {}
-    for mask in masks:
-        blocked = set(table_block)
-        for oi, b in obj_block.items():
-            if not (mask >> oi) & 1:
-                blocked |= b
-
-        comp = {}
-        cid = 0
-        for seed in qstar_idx:
-            if seed in comp:
-                continue
-            comp[seed] = cid
-            q = deque([seed])
-            while q:
-                cur = q.popleft()
-                for nb in edges.get(cur, []):
-                    if nb in comp or (cur, nb) in blocked:
+                req = 0
+                for oi, obj in enumerate(objects):
+                    pose = state.object_poses.get(obj)
+                    if pose is None:
                         continue
-                    comp[nb] = cid
-                    q.append(nb)
-            cid += 1
+                    if edge.is_blocked(nodes, world, state.holding,
+                                       obj, pose):
+                        req |= 1 << oi
+                self.by_req[req].append(key)
 
-        mat = {}
-        for i, qi in enumerate(qstar_idx):
-            for j, qj in enumerate(qstar_idx):
-                mat[(i, j)] = comp.get(qi) == comp.get(qj)
-        reach[mask] = mat
-    return reach
+        self._matrices = {}
+        self._parent = None
+        self._cur_mask = None
+        self._applied = set()
+
+    # -- union-find -----------------------------------------------------
+    def _find(self, a):
+        p = self._parent
+        while p[a] != a:
+            p[a] = p[p[a]]
+            a = p[a]
+        return a
+
+    def _union(self, a, b):
+        ra, rb = self._find(a), self._find(b)
+        if ra != rb:
+            self._parent[rb] = ra
+
+    def _build(self, mask):
+        """Extend the union-find to ``mask``, rebuilding only if needed."""
+        if self._cur_mask is None or (self._cur_mask & ~mask):
+            # not a superset of what we already have -> start over
+            self._parent = list(range(len(self.crg.nodes)))
+            self._applied = set()
+            self._cur_mask = 0
+        for req, edges in self.by_req.items():
+            if req in self._applied:
+                continue
+            if req & ~mask:          # some blocker is still present
+                continue
+            self._applied.add(req)
+            for i, j in edges:
+                self._union(i, j)
+        self._cur_mask = mask
+
+    # -- the interface COMPUTE-COSTS uses -------------------------------
+    def __getitem__(self, mask):
+        mat = self._matrices.get(mask)
+        if mat is not None:
+            return mat
+        self._build(mask)
+        roots = [self._find(idx) for idx in self.qstar_idx]
+        n = len(roots)
+        mat = {(i, j): roots[i] == roots[j]
+               for i in range(n) for j in range(n)}
+        self._matrices[mask] = mat
+        return mat
 
 
 class RelaxedPlanningGraph:
     """Delete-relaxed planning graph (RPG) over the EAS + CRG, following
-    FFRob (COMPUTE-COSTS, figure 6; EXTRACT-RELAVED-PLAN, figure 8).
+    FFRob (COMPUTE-COSTS, figure 6; EXTRACT-RELAXED-PLAN, figure 8).
 
     The relaxed state s+ maps each variable to the *set* of values it may
     simultaneously take.  Conditions are evaluated in s+ (HOLDS+ /
@@ -299,13 +416,10 @@ class RelaxedPlanningGraph:
     first-layer effects of that relaxed plan.
     """
 
-    def __init__(self, crg, world, goals, pickup_radius=0.60,
-                 place_radius=0.55):
+    def __init__(self, crg, world, goals):
         self.crg = crg
         self.world = world
         self.goals = goals
-        self.pickup_radius = pickup_radius
-        self.place_radius = place_radius
         self._cache = {}
 
     def compute(self, state):
@@ -322,14 +436,11 @@ class RelaxedPlanningGraph:
     # ------------------------------------------------------------------
     def _compute(self, state):
         actions, qstar, pick_cfg, place_cfg = ground_actions(
-            self.crg, self.world, state, self.goals,
-            self.pickup_radius, self.place_radius)
+            self.crg, self.world, state, self.goals)
 
         objects = [n for n in state.object_poses]
-        m = len(objects)
-        masks = list(range(1 << m))
-        reach = _reach_tables(self.crg, self.world, state, objects,
-                              qstar, masks)
+        # Lazy + incremental, as in figures 18/19 -- no 2**m enumeration.
+        reach = ReachOracle(self.crg, self.world, state, objects, qstar)
 
         goal_conds = [("eq", "vh", None)]
         for obj, goal in self.goals.items():
@@ -494,7 +605,7 @@ class RelaxedPlanningGraph:
         return mask
 
     # ------------------------------------------------------------------
-    # EXTRACT-RELAVED-PLAN (figure 8): backward pass over the cost layers
+    # EXTRACT-RELAXED-PLAN (figure 8): backward pass over the cost layers
     # that greedily assembles a relaxed plan; h_ff = |plan|.  Also returns
     # the first-layer (cost-1) effects for helpful actions.
     # ------------------------------------------------------------------

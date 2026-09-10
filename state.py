@@ -33,7 +33,9 @@ class State:
             rp = np.array([rp[0], rp[1], 0.0])
         vars_dict = {'vr': rp, 'vh': holding}
         for name, obj in object_poses.items():
-            if isinstance(obj, dict) and 'pos' in obj:
+            if obj is None:
+                vars_dict[name] = None
+            elif isinstance(obj, dict) and 'pos' in obj:
                 vars_dict[name] = np.array(obj['pos']).flatten()
             else:
                 vars_dict[name] = np.array(obj).flatten()

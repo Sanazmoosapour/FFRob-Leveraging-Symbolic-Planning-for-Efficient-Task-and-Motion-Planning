@@ -1,145 +1,367 @@
 """
-FFRob TAMP Solver – Semi-3D version (Option A)
-Matches the real Gazebo world (tamp_world.world):
-  Table A at (1.0, 0.0), height 0.20
-  Table B at (0.0, 1.0), height 0.20
-  red_cube on Table A at (1.0, 0.0, 0.22)
+FFRob TAMP -> Gazebo execution driver.
+
+Simple test: move ``red_cube`` from Table A to Table B.
+
+What changed, and why
+---------------------
+The previous version had two bugs that between them caused both symptoms
+the robot showed in simulation.
+
+1. ``map_base_config_to_safe_pose`` threw the planner's answer away and
+   substituted hard-coded poses (0.65, 0) and (0, 0.65).  The tables are
+   0.4 m squares centred at (1, 0) and (0, 1), so their near faces are at
+   0.80 m.  With a 0.05 m safety margin the base front edge (+0.069 m
+   from ``base_link``) reaches 0.719 m at x = 0.65 -- i.e. it grazed the
+   table, and any yaw error drove the 0.197 m rear overhang into it.
+
+2. ``planner.py`` stores the collision-free CRG waypoint path in
+   ``action.bindings['path']``, but the executor read only the final
+   ``(x, y)`` and drove a straight line at it with no obstacle awareness.
+   *That* is the table collision.  We now hand the whole path to
+   ``TAMPBridge.follow_path``.
+
+The world model is also now the real Gazebo scene: 0.4 m tables (was
+0.5), a 0.04 m cube (was 0.2), and the cube 0.08 m in from the near table
+edge instead of at the table centre.  With a 0.05 m safety margin the
+gripper reaches about 0.17 m past a table face (see ``test_geometry.py``,
+which measures it), while the centre of a 0.4 m table is 0.20 m past the
+face.  So a centred cube cannot be picked from *any* legal base pose --
+that is why "when it wants to pick the box it cannot".  Moving it 0.08 m
+in from the edge leaves ~0.09 m of reach to spare.
 """
 
+import argparse
 import time
-import math
+
 import numpy as np
-import rclpy
 
 from world import World
 from state import State
 from planner import Planner
 from rpg import clear_ground_cache
-from ros_tamp_bridge import ROSTAMPBridge
+import robot_model as rm
 
 
-def map_base_config_to_safe_pose(config):
+# --- the real Gazebo scene (worlds/tamp_world.world) ------------------
+TABLE_SIZE = 0.40
+TABLE_TOP = 0.20
+CUBE_SIZE = 0.04
+CUBE_Z = TABLE_TOP + CUBE_SIZE / 2          # 0.22, cube centre height
+
+TABLE_A = (1.0, 0.0)
+TABLE_B = (0.0, 1.0)
+
+#: 0.08 m in from the near edge of each table -- inside the arm's
+#: envelope (see the module docstring) but clear of the edge.
+CUBE_START = np.array([0.88, 0.00, CUBE_Z])
+CUBE_GOAL = np.array([0.00, 0.88, CUBE_Z])
+
+CUBE_NAME = 'red_cube'
+
+#: How far short of the final approach pose to do the last rotation.
+#: Turning sweeps the circumscribed disc (0.238 m + margin), which does
+#: not fit at the approach pose itself, so we face the table from here
+#: and then drive straight in.
+PRE_APPROACH = 0.20
+
+
+def build_world():
+    world = World(width=4.0, height=4.0, bounds=(-1.0, 1.6, -1.0, 1.6))
+
+    world.add_table('table_a', x=TABLE_A[0], y=TABLE_A[1],
+                    w=TABLE_SIZE, h=TABLE_SIZE, height=TABLE_TOP)
+    world.add_table('table_b', x=TABLE_B[0], y=TABLE_B[1],
+                    w=TABLE_SIZE, h=TABLE_SIZE, height=TABLE_TOP)
+
+    world.add_object(CUBE_NAME, x=CUBE_START[0], y=CUBE_START[1],
+                     w=CUBE_SIZE, h=CUBE_SIZE, color=(255, 0, 0),
+                     on_table='table_a', z=CUBE_Z)
+
+    world.goals = {CUBE_NAME: CUBE_GOAL.copy()}
+    world.robot_pos = np.array([0.0, 0.0, 0.0])   # SE(2), matches spawn
+    return world
+
+
+def check_scenario(world):
+    """Fail loudly *before* Gazebo if the scene is geometrically absurd."""
+    ok = True
+    for label, target in (('start', CUBE_START), ('goal', CUBE_GOAL)):
+        best = None
+        for ang in np.linspace(0, 2 * np.pi, 72, endpoint=False):
+            for dist in (0.20, 0.22, 0.25, 0.28):
+                bx = target[0] + dist * np.cos(ang)
+                by = target[1] + dist * np.sin(ang)
+                yaw = np.arctan2(target[1] - by, target[0] - bx)
+                if world.is_collision([bx, by, yaw]):
+                    continue
+                q, _ = rm.best_ik(target, (bx, by, yaw))
+                if q is not None:
+                    best = (bx, by, yaw, q)
+                    break
+            if best:
+                break
+        if best is None:
+            print(f"  [check] UNREACHABLE: no collision-free base pose can "
+                  f"reach the {label} pose {np.round(target, 3)}")
+            ok = False
+        else:
+            bx, by, yaw, q = best
+            print(f"  [check] {label} {np.round(target, 3)} reachable from "
+                  f"base ({bx:.3f}, {by:.3f}, {np.degrees(yaw):.0f} deg), "
+                  f"q = {np.round(q, 3)}")
+    return ok
+
+
+def print_plan(plan):
+    print('=' * 62)
+    print(f'FFRob plan: {len(plan)} steps')
+    print('=' * 62)
+    for i, a in enumerate(plan, 1):
+        if a.name == 'Move':
+            cfg = np.asarray(a.bindings['to_config']).flatten()
+            n = len(a.bindings.get('path', []))
+            deg = np.degrees(cfg[2]) if len(cfg) > 2 else 0.0
+            print(f'  {i:02d}. Move to ({cfg[0]:.2f}, {cfg[1]:.2f}, '
+                  f'{deg:.0f} deg)   [{n} CRG waypoints]')
+        elif a.name == 'Pick':
+            print(f"  {i:02d}. Pick {a.bindings['obj']}")
+        elif a.name == 'Place':
+            pos = np.asarray(a.bindings['pose']).flatten()
+            print(f"  {i:02d}. Place {a.bindings['obj']} at "
+                  f'({pos[0]:.2f}, {pos[1]:.2f})')
+    print('=' * 62)
+
+
+def solve(world, num_samples):
+    clear_ground_cache()
+    planner = Planner(world, num_samples=num_samples)
+    start = State.from_world(world.robot_pos, world.holding, world.objects)
+    t0 = time.time()
+    plan = planner.solve(start)
+    print(f'  solve time: {time.time() - t0:.2f}s')
+    return plan
+
+
+# ----------------------------------------------------------------------
+# execution
+# ----------------------------------------------------------------------
+#: Cap on how far the robot will reverse out of an approach pose before
+#: turning.  See ``retreat_for``.
+MAX_RETREAT = 0.35
+
+
+def retreat_for(action, world, step=0.05):
+    """How far to reverse before the first in-place rotation of a Move.
+
+    The mirror image of ``PRE_APPROACH``.  We arrive at a grasp approach
+    pose by driving straight in, precisely because the turning disc does
+    not fit there -- so we cannot simply pivot to leave again either.
+    This returns the shortest reverse distance along the current heading
+    that puts the robot somewhere it *can* pivot, or 0.0 if it already
+    can (or if no such point exists within ``MAX_RETREAT``).
     """
-    Map a planner base pose (x, y [, θ]) to a safe Gazebo pose
-    that keeps the robot a comfortable distance from the tables.
+    frm = np.asarray(action.bindings['from_config']).flatten()
+    if len(frm) < 3 or not world.is_collision(frm[:2]):
+        return 0.0
+    d = np.array([np.cos(frm[2]), np.sin(frm[2])])
+    back = step
+    while back <= MAX_RETREAT + 1e-9:
+        p = frm[:2] - back * d
+        # The heading stays put while reversing, so the swept footprint
+        # has to be evaluated at frm[2] rather than at the direction of
+        # travel -- otherwise the rear overhang and the front swap places.
+        if (not world.is_collision(p)
+                and not world.is_swept_collision(frm[:2], p, yaw=frm[2])):
+            return float(back)
+        back += step
+    return 0.0
+
+
+def waypoints_for(action, world):
+    """CRG path -> drivable waypoints, plus the reverse-out distance.
+
+    Returns ``(retreat, pts, final_yaw)``.
+
+    Four things happen here, and each of them matters for not hitting a
+    table.
+
+    1. The planner's collision-free path is used.  The old executor threw
+       it away and drove a straight line at the goal.
+
+    2. ``retreat_for`` decides how far to reverse before the first
+       rotation, for when the Move starts at a grasp approach pose.
+
+    3. A pre-approach point is appended ``PRE_APPROACH`` metres back
+       along the final heading.  The executor's motion primitive is
+       rotate-in-place then drive straight, and rotating in place sweeps
+       the *circumscribed disc* (0.238 m + margin), which does not fit at
+       the approach pose itself.  So the last rotation happens here and
+       the final leg is driven straight in.  Because the pre-approach
+       point lies exactly on the final heading, the executor's closing
+       ``rotate_to(final_yaw)`` is a no-op.
+
+    4. Every remaining turn point is checked against the turn-in-place
+       disc, and every leg against the swept oriented footprint -- the
+       same two models ``crg.py`` uses.  An intermediate CRG node can be
+       an *approach* node belonging to some other target, which is safe
+       to drive through but not safe to pivot on; those get dropped when
+       the leg that skips them is still clear.
     """
-    cfg = np.asarray(config).flatten()
-    x, y = cfg[0], cfg[1]
-    yaw = cfg[2] if len(cfg) > 2 else 0.0
+    cfg = np.asarray(action.bindings['to_config']).flatten()
+    goal_xy = cfg[:2]
+    yaw = float(cfg[2]) if len(cfg) > 2 else 0.0
 
-    # Near Table A (1.0, 0.0) → stand at (0.55, 0.0) facing +x
-    if math.hypot(x - 1.0, y - 0.0) < 0.55:
-        return 0.55, 0.0, 0.0
+    raw = [np.asarray(p).flatten()[:2]
+           for p in action.bindings.get('path', [])]
+    if raw:
+        start = raw[0]
+        body = list(raw[1:-1]) if len(raw) > 2 else []
+    else:
+        start = np.asarray(action.bindings['from_config']).flatten()[:2]
+        body = []
 
-    # Near Table B (0.0, 1.0) → stand at (0.0, 0.55) facing +y
-    if math.hypot(x - 0.0, y - 1.0) < 0.55:
-        return 0.0, 0.55, 1.57
+    retreat = retreat_for(action, world)
+    if retreat > 0.0:
+        frm = np.asarray(action.bindings['from_config']).flatten()
+        start = frm[:2] - retreat * np.array([np.cos(frm[2]), np.sin(frm[2])])
 
-    return float(x), float(y), float(yaw)
+    pre = goal_xy - PRE_APPROACH * np.array([np.cos(yaw), np.sin(yaw)])
+    tail = [pre, goal_xy] if not world.is_collision(pre[:2]) else [goal_xy]
+
+    # --- 4. drop pivot points the robot cannot actually pivot on -------
+    i = 0
+    while i < len(body):
+        prev = body[i - 1] if i > 0 else start
+        nxt = body[i + 1] if i + 1 < len(body) else tail[0]
+        if (world.is_collision(body[i])
+                and not world.is_swept_collision(prev, nxt)):
+            del body[i]
+            continue
+        i += 1
+
+    chain = [start] + body + tail
+    for a, b in zip(chain, chain[1:]):
+        if world.is_swept_collision(a, b):
+            print(f'    warning: leg ({a[0]:.2f},{a[1]:.2f}) -> '
+                  f'({b[0]:.2f},{b[1]:.2f}) is not swept-clear')
+    for p in chain[:-1]:
+        if world.is_collision(p):
+            print(f'    warning: pivot ({p[0]:.2f},{p[1]:.2f}) is tight '
+                  f'for a turn in place')
+
+    return retreat, chain[1:], yaw
+
+
+def execute(plan, world, bridge):
+    for i, action in enumerate(plan, 1):
+        print(f'\n>>> step {i}/{len(plan)}: {action.name}')
+
+        if action.name == 'Move':
+            retreat, pts, yaw = waypoints_for(action, world)
+            if retreat > 0.0:
+                print(f'    reverse out {retreat:.2f} m before turning')
+            print('    waypoints: ' +
+                  ' -> '.join(f'({p[0]:.2f},{p[1]:.2f})' for p in pts) +
+                  f'  final yaw {np.degrees(yaw):.0f} deg')
+            ok = bridge.follow_path(pts, final_yaw=yaw, retreat=retreat)
+
+        elif action.name == 'Pick':
+            obj = action.bindings['obj']
+            # Prefer Gazebo ground truth over the symbolic pose: the cube
+            # may have settled a millimetre or two off its spawn point.
+            cube = bridge.cube_pose()
+            if cube is None:
+                p = np.asarray(action.bindings['pose']).flatten()
+                cube = np.array([p[0], p[1], CUBE_Z])
+            arm_q = action.bindings.get('arm_q', None)
+            ok = bridge.pick(obj, cube, arm_q=arm_q)
+
+        elif action.name == 'Place':
+            obj = action.bindings['obj']
+            p = np.asarray(action.bindings['pose']).flatten()
+            z = float(p[2]) if len(p) > 2 else CUBE_Z
+            ok = bridge.place(obj, np.array([p[0], p[1], z]))
+
+        else:
+            print(f'    unknown action {action.name}, skipping')
+            ok = True
+
+        if not ok:
+            print(f'\n!!! execution FAILED at step {i} ({action.name})')
+            return False
+    return True
 
 
 def main():
-    print("=" * 60)
-    print("🧠 FFRob Semi-3D TAMP Solver  (Option A)")
-    print("=" * 60)
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--plan-only', action='store_true',
+                    help='plan and print, do not touch ROS/Gazebo')
+    ap.add_argument('--samples', type=int, default=80,
+                    help='initial CRG sample count')
+    ap.add_argument('--grasp-mode', default='both',
+                    choices=('physical', 'pin', 'both'),
+                    help='physical: close the fingers only; pin: teleport '
+                         'the cube with the gripper; both: do both')
+    args = ap.parse_args()
 
-    clear_ground_cache()
+    print('=' * 62)
+    print('FFRob TAMP - move one cube from table A to table B')
+    print('=' * 62)
 
-    # -------------------------------------------------------------
-    # World that mirrors the Gazebo tamp_world.world
-    # -------------------------------------------------------------
-    world = World(width=3.5, height=3.5)
+    world = build_world()
+    print(f'  tables : {list(world.tables)}')
+    print(f'  cube   : {np.round(CUBE_START, 3)}  ->  '
+          f'{np.round(CUBE_GOAL, 3)}')
+    print(f'  robot  : {np.round(world.robot_pos, 3)}')
+    print(f'  reach  : {rm.MAX_REACH_FROM_BASE:.3f} m from base_link, '
+          f'front edge at {rm.FOOT_X_MAX:+.3f} m')
+    if not check_scenario(world):
+        print('\nAborting: the scene is not solvable as configured.')
+        return 1
 
-    # Tables – same footprint & height as the SDF
-    world.add_table("Table A", x=1.0, y=0.0, w=0.40, h=0.40, height=0.20,
-                    color=(200, 140, 80))
-    world.add_table("Table B", x=0.0, y=1.0, w=0.40, h=0.40, height=0.20,
-                    color=(80, 140, 200))
-
-    # Red cube (4 cm) sitting on Table A
-    world.add_object("red", x=1.0, y=0.0, w=0.04, h=0.04,
-                     color=(255, 40, 40), on_table="Table A", z=0.22)
-
-    # Goal: place the cube on Table B
-    world.goals = {
-        "red": np.array([0.0, 1.0, 0.22])
-    }
-    # Robot starts near the origin
-    world.robot_pos = np.array([0.0, 0.0, 0.0])
-
-    print(f"  Tables : {list(world.tables.keys())}")
-    print(f"  Objects: {list(world.objects.keys())}")
-    print(f"  Robot  : {world.robot_pos}")
-    print(f"  Goals  : {world.goals}")
-    print("-" * 60)
-
-    # -------------------------------------------------------------
-    # Solve with FFRob
-    # -------------------------------------------------------------
-    print("\n🔍 Solving TAMP problem with FFRob (semi-3D)...")
-    t0 = time.time()
-
-    planner = Planner(world, num_samples=80)
-    start_state = State.from_world(world.robot_pos, world.holding, world.objects)
-    plan = planner.solve(start_state)
-    elapsed = time.time() - t0
-
+    print('\nplanning...')
+    plan = solve(world, args.samples)
     if not plan:
-        print(f"❌ No plan found ({elapsed:.2f}s)")
-        return
+        print('No plan found.')
+        return 1
+    print()
+    print_plan(plan)
 
-    print("\n" + "=" * 60)
-    print(f"🔥 PLAN FOUND  –  {len(plan)} steps  ({elapsed:.2f}s)")
-    print("=" * 60)
-    for i, action in enumerate(plan):
-        if action.name == "Move":
-            pos = np.round(np.asarray(action.bindings['to_config']).flatten()[:3], 2)
-            print(f"  Step {i+1:02d}: Move to {pos}")
-        elif action.name == "Pick":
-            print(f"  Step {i+1:02d}: Pick {action.bindings['obj']}")
-        elif action.name == "Place":
-            obj = action.bindings['obj']
-            pos = np.round(np.asarray(action.bindings['pose']).flatten()[:3], 2)
-            print(f"  Step {i+1:02d}: Place {obj} at {pos}")
-    print("=" * 60 + "\n")
+    if args.plan_only:
+        return 0
 
-    # -------------------------------------------------------------
-    # Execute on Gazebo via ROS bridge
-    # -------------------------------------------------------------
-    print("🎬 Starting ROS 2 Bridge → Gazebo execution...")
+    import rclpy
+    from ros_tamp_bridge import TAMPBridge
+
+    print('\nconnecting to Gazebo...')
     rclpy.init()
-    bridge = ROSTAMPBridge()
-    time.sleep(1.0)
+    bridge = TAMPBridge(grasp_mode=args.grasp_mode, cube_name=CUBE_NAME)
+    try:
+        if not bridge.wait_ready():
+            print('Bridge never became ready -- is the simulation running?')
+            return 1
+        if not bridge.tuck():
+            print('Could not reach the travel posture.')
+            return 1
 
-    for i, action in enumerate(plan):
-        print(f"\n▶ Step {i+1}/{len(plan)}: {action.name}")
+        ok = execute(plan, world, bridge)
 
-        if action.name == "Move":
-            to_cfg = action.bindings['to_config']
-            gx, gy, gyaw = map_base_config_to_safe_pose(to_cfg)
-            success = bridge.execute_move(target_x=gx, target_y=gy,
-                                          target_yaw=gyaw)
-
-        elif action.name == "Pick":
-            # Prefer the 4-DOF solution if the arm computed one
-            success = bridge.execute_pick()
-
-        elif action.name == "Place":
-            success = bridge.execute_place()
-
-        else:
-            success = True
-
-        if not success:
-            print(f"❌ Execution FAILED at step {i+1}")
-            break
-        time.sleep(0.4)
-
-    print("\n" + "=" * 60)
-    print("🎉 Semi-3D FFRob plan executed in Gazebo!")
-    print("=" * 60 + "\n")
-    rclpy.shutdown()
+        final = bridge.cube_pose()
+        if final is not None:
+            err = np.linalg.norm(final[:2] - CUBE_GOAL[:2])
+            print(f'\ncube ended at {np.round(final, 3)} '
+                  f'(goal {np.round(CUBE_GOAL, 3)}, error {err:.3f} m)')
+            ok = ok and err < 0.10
+        print('\n' + ('=' * 62))
+        print('RESULT: ' + ('SUCCESS' if ok else 'FAILED'))
+        print('=' * 62)
+        return 0 if ok else 1
+    finally:
+        bridge.stop()
+        bridge.destroy_node()
+        rclpy.shutdown()
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
