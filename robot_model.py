@@ -117,7 +117,7 @@ JOINT_UPPER = np.array([JOINT_LIMITS[n][1] for n in JOINT_NAMES])
 GRIPPER_JOINT = 'gripper_left_joint'
 #: prismatic, limits (-0.010, 0.019); finger origins at y = +/-0.021.
 GRIPPER_OPEN = 0.010
-GRIPPER_CLOSED = 0.008
+GRIPPER_CLOSED = -0.010
 #: Half-gap between the fingers as a function of the joint value.
 GRIPPER_FINGER_Y0 = 0.021
 
